@@ -256,15 +256,27 @@ type fetchModelsResp struct {
 	} `json:"models"`
 }
 
-type quotaSummaryResp struct {
-	Buckets []struct {
-		ModelID           string   `json:"modelId"`
-		ModelGroup        string   `json:"modelGroup"`
-		BucketID          string   `json:"bucketId"`
-		RemainingFraction *float64 `json:"remainingFraction"`
-		ResetTime         string   `json:"resetTime"`
-	} `json:"buckets"`
+type quotaSummaryBucket struct {
+	BucketID          string   `json:"bucketId"`
+	RemainingFraction *float64 `json:"remainingFraction"`
+	ResetTime         string   `json:"resetTime"`
+	Disabled          bool     `json:"disabled"`
 }
+
+// retrieveUserQuotaSummary returns groups[].buckets[] (gemini-5h,
+// gemini-weekly, 3p-5h, 3p-weekly). Weekly windows exist ONLY here;
+// fetchAvailableModels quotaInfo matches just the 5h buckets.
+type quotaSummaryResp struct {
+	Groups []struct {
+		DisplayName string               `json:"displayName"`
+		Buckets     []quotaSummaryBucket `json:"buckets"`
+	} `json:"groups"`
+	Buckets []quotaSummaryBucket `json:"buckets"`
+}
+
+// Cloud Code omits gemini-* buckets for bare/legacy User-Agents on the
+// quota-summary endpoint; the Hub client identity returns all groups.
+const quotaSummaryUserAgent = "antigravity/hub/2.23.1 darwin/arm64"
 
 // FetchQuota queries loadCodeAssist (to discover project_id and plan tier) and
 // fetchAvailableModels / retrieveUserQuotaSummary across primary & daily endpoints,
@@ -295,19 +307,20 @@ func (c *Client) FetchQuota(ctx context.Context, accessToken, projectID string) 
 	var bestSnap *Snapshot
 	var lastErr error
 	for _, base := range bases {
-		snap, err := c.fetchModelsFromBase(ctx, httpClient, base, ua, accessToken, bodyBytes)
+		// Quota summary is authoritative (only source of weekly windows);
+		// fetchAvailableModels is the fallback for builds without it.
+		snap, err := c.fetchQuotaSummaryFromBase(ctx, httpClient, base, accessToken, bodyBytes)
 		if errors.Is(err, ErrUnauthorized) {
 			return nil, ErrUnauthorized
 		}
 		if err != nil {
 			lastErr = err
-			// Fallback: try retrieveUserQuotaSummary on the same base
-			if sumSnap, serr := c.fetchQuotaSummaryFromBase(ctx, httpClient, base, ua, accessToken, bodyBytes); serr == nil {
-				snap = sumSnap
-			} else {
-				if errors.Is(serr, ErrUnauthorized) {
-					return nil, ErrUnauthorized
-				}
+			snap, err = c.fetchModelsFromBase(ctx, httpClient, base, ua, accessToken, bodyBytes)
+			if errors.Is(err, ErrUnauthorized) {
+				return nil, ErrUnauthorized
+			}
+			if err != nil {
+				lastErr = err
 				continue
 			}
 		}
@@ -315,14 +328,12 @@ func (c *Client) FetchQuota(ctx context.Context, accessToken, projectID string) 
 		snap.PlanTier = discoveredTier
 		snap.ProjectID = effectiveProject
 
-		if bestSnap == nil || isMoreInformativeSnapshot(snap, bestSnap) {
+		// Production and daily hosts can disagree (one may report an
+		// untouched weekly window); keep the lower remaining per pool.
+		if bestSnap == nil {
 			bestSnap = snap
-		}
-		// If we already observed both pools and at least one shows active consumption (< 100%)
-		// or weekly info is present, no need to probe further endpoints.
-		if bestSnap.Gemini.Available && bestSnap.Claude.Available &&
-			(bestSnap.Gemini.RemainingPct < 99.9 || bestSnap.Claude.RemainingPct < 99.9) {
-			break
+		} else {
+			mergeSnapshotMin(bestSnap, snap)
 		}
 	}
 
@@ -367,13 +378,13 @@ func (c *Client) fetchModelsFromBase(ctx context.Context, httpClient *http.Clien
 	return snap, nil
 }
 
-func (c *Client) fetchQuotaSummaryFromBase(ctx context.Context, httpClient *http.Client, base, ua, accessToken string, bodyBytes []byte) (*Snapshot, error) {
+func (c *Client) fetchQuotaSummaryFromBase(ctx context.Context, httpClient *http.Client, base, accessToken string, bodyBytes []byte) (*Snapshot, error) {
 	endpoint := base + "/v1internal:retrieveUserQuotaSummary"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
-	applyAntigravityHeaders(req, accessToken, ua)
+	applyAntigravityHeaders(req, accessToken, quotaSummaryUserAgent)
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
@@ -396,7 +407,7 @@ func (c *Client) fetchQuotaSummaryFromBase(ctx context.Context, httpClient *http
 		return nil, fmt.Errorf("decode retrieveUserQuotaSummary: %w", err)
 	}
 	snap := aggregateSummaryBuckets(parsed, time.Now().UTC())
-	if !snap.Gemini.Available && !snap.Claude.Available {
+	if !snap.Gemini.Available && !snap.Claude.Available && !snap.Weekly.Available {
 		return nil, fmt.Errorf("%s returned no usable buckets", endpoint)
 	}
 	return snap, nil
@@ -410,32 +421,9 @@ func applyAntigravityHeaders(req *http.Request, accessToken, ua string) {
 	req.Header.Set("Client-Metadata", `{"ideType":"ANTIGRAVITY","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}`)
 }
 
-func isMoreInformativeSnapshot(cand, cur *Snapshot) bool {
-	candPools := boolToInt(cand.Gemini.Available) + boolToInt(cand.Claude.Available) + boolToInt(cand.Weekly.Available)
-	curPools := boolToInt(cur.Gemini.Available) + boolToInt(cur.Claude.Available) + boolToInt(cur.Weekly.Available)
-	if candPools != curPools {
-		return candPools > curPools
-	}
-	// If one endpoint reports active consumption (< 100%) while the other reports static 100%,
-	// prefer the one showing real consumption.
-	candDepleted := (cand.Gemini.Available && cand.Gemini.RemainingPct < 99.9) || (cand.Claude.Available && cand.Claude.RemainingPct < 99.9)
-	curDepleted := (cur.Gemini.Available && cur.Gemini.RemainingPct < 99.9) || (cur.Claude.Available && cur.Claude.RemainingPct < 99.9)
-	if candDepleted != curDepleted {
-		return candDepleted
-	}
-	return false
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
 func aggregatePools(resp fetchModelsResp, now time.Time) *Snapshot {
 	snap := &Snapshot{
-		CapturedAt: now,
+		CapturedAt:   now,
 		Gemini:       PoolQuota{Name: "GEMINI"},
 		Claude:       PoolQuota{Name: "CLAUDE"},
 		Weekly:       PoolQuota{Name: "WEEKLY"},
@@ -476,37 +464,59 @@ func aggregatePools(resp fetchModelsResp, now time.Time) *Snapshot {
 
 func aggregateSummaryBuckets(resp quotaSummaryResp, now time.Time) *Snapshot {
 	snap := &Snapshot{
-		CapturedAt: now,
+		CapturedAt:   now,
 		Gemini:       PoolQuota{Name: "GEMINI"},
 		Claude:       PoolQuota{Name: "CLAUDE"},
 		Weekly:       PoolQuota{Name: "WEEKLY"},
 		GeminiWeekly: PoolQuota{Name: "GEMINI_WEEKLY"},
 		ClaudeWeekly: PoolQuota{Name: "CLAUDE_WEEKLY"},
 	}
-	for _, b := range resp.Buckets {
-		frac, ok := resolveRemainingFraction(b.RemainingFraction, b.ResetTime)
-		if !ok {
+	buckets := resp.Buckets
+	for _, g := range resp.Groups {
+		buckets = append(buckets, g.Buckets...)
+	}
+	for _, b := range buckets {
+		// A bucket without remainingFraction has no reading; in the
+		// summary payload that means "not reported", not exhausted.
+		if b.Disabled || b.RemainingFraction == nil {
 			continue
 		}
-		key := strings.ToLower(b.ModelID + " " + b.ModelGroup + " " + b.BucketID)
-		if strings.Contains(key, "weekly") {
-			updatePoolMin(&snap.Weekly, frac, b.ResetTime)
-			switch classifyModelPool(key) {
-			case "gemini":
-				updatePoolMin(&snap.GeminiWeekly, frac, b.ResetTime)
-			case "claude":
-				updatePoolMin(&snap.ClaudeWeekly, frac, b.ResetTime)
-			}
-			continue
-		}
-		switch classifyModelPool(key) {
-		case "gemini":
+		frac := *b.RemainingFraction
+		switch strings.ToLower(strings.TrimSpace(b.BucketID)) {
+		case "gemini-5h":
 			updatePoolMin(&snap.Gemini, frac, b.ResetTime)
-		case "claude":
+		case "gemini-weekly":
+			updatePoolMin(&snap.GeminiWeekly, frac, b.ResetTime)
+		case "3p-5h":
 			updatePoolMin(&snap.Claude, frac, b.ResetTime)
+		case "3p-weekly":
+			updatePoolMin(&snap.ClaudeWeekly, frac, b.ResetTime)
+		}
+	}
+	// Global weekly = the tighter of the two weekly pools.
+	for _, wk := range []PoolQuota{snap.GeminiWeekly, snap.ClaudeWeekly} {
+		if wk.Available {
+			updatePoolMin(&snap.Weekly, wk.RemainingPct/100.0, wk.ResetAt.Format(time.RFC3339))
 		}
 	}
 	return snap
+}
+
+// mergeSnapshotMin folds src into dst keeping the lower remaining
+// percentage (with its reset time) per pool.
+func mergeSnapshotMin(dst, src *Snapshot) {
+	pairs := []struct{ d, s *PoolQuota }{
+		{&dst.Gemini, &src.Gemini},
+		{&dst.Claude, &src.Claude},
+		{&dst.Weekly, &src.Weekly},
+		{&dst.GeminiWeekly, &src.GeminiWeekly},
+		{&dst.ClaudeWeekly, &src.ClaudeWeekly},
+	}
+	for _, pr := range pairs {
+		if pr.s.Available {
+			updatePoolMin(pr.d, pr.s.RemainingPct/100.0, pr.s.ResetAt.Format(time.RFC3339))
+		}
+	}
 }
 
 // resolveRemainingFraction handles Protobuf JSON omitting remainingFraction when it is 0.0
