@@ -43,6 +43,8 @@ type Snapshot struct {
 	Gemini       PoolQuota `json:"gemini"`
 	Claude       PoolQuota `json:"claude"`
 	Weekly       PoolQuota `json:"weekly"`
+	GeminiWeekly PoolQuota `json:"gemini_weekly,omitempty"`
+	ClaudeWeekly PoolQuota `json:"claude_weekly,omitempty"`
 }
 
 type CodeAssistInfo struct {
@@ -434,9 +436,11 @@ func boolToInt(b bool) int {
 func aggregatePools(resp fetchModelsResp, now time.Time) *Snapshot {
 	snap := &Snapshot{
 		CapturedAt: now,
-		Gemini:     PoolQuota{Name: "GEMINI"},
-		Claude:     PoolQuota{Name: "CLAUDE"},
-		Weekly:     PoolQuota{Name: "WEEKLY"},
+		Gemini:       PoolQuota{Name: "GEMINI"},
+		Claude:       PoolQuota{Name: "CLAUDE"},
+		Weekly:       PoolQuota{Name: "WEEKLY"},
+		GeminiWeekly: PoolQuota{Name: "GEMINI_WEEKLY"},
+		ClaudeWeekly: PoolQuota{Name: "CLAUDE_WEEKLY"},
 	}
 
 	for modelID, m := range resp.Models {
@@ -458,6 +462,12 @@ func aggregatePools(resp fetchModelsResp, now time.Time) *Snapshot {
 		if m.WeeklyQuotaInfo != nil {
 			if frac, ok := resolveRemainingFraction(m.WeeklyQuotaInfo.RemainingFraction, m.WeeklyQuotaInfo.ResetTime); ok {
 				updatePoolMin(&snap.Weekly, frac, m.WeeklyQuotaInfo.ResetTime)
+				switch classifyModelPool(lower) {
+				case "gemini":
+					updatePoolMin(&snap.GeminiWeekly, frac, m.WeeklyQuotaInfo.ResetTime)
+				case "claude":
+					updatePoolMin(&snap.ClaudeWeekly, frac, m.WeeklyQuotaInfo.ResetTime)
+				}
 			}
 		}
 	}
@@ -467,9 +477,11 @@ func aggregatePools(resp fetchModelsResp, now time.Time) *Snapshot {
 func aggregateSummaryBuckets(resp quotaSummaryResp, now time.Time) *Snapshot {
 	snap := &Snapshot{
 		CapturedAt: now,
-		Gemini:     PoolQuota{Name: "GEMINI"},
-		Claude:     PoolQuota{Name: "CLAUDE"},
-		Weekly:     PoolQuota{Name: "WEEKLY"},
+		Gemini:       PoolQuota{Name: "GEMINI"},
+		Claude:       PoolQuota{Name: "CLAUDE"},
+		Weekly:       PoolQuota{Name: "WEEKLY"},
+		GeminiWeekly: PoolQuota{Name: "GEMINI_WEEKLY"},
+		ClaudeWeekly: PoolQuota{Name: "CLAUDE_WEEKLY"},
 	}
 	for _, b := range resp.Buckets {
 		frac, ok := resolveRemainingFraction(b.RemainingFraction, b.ResetTime)
@@ -479,6 +491,12 @@ func aggregateSummaryBuckets(resp quotaSummaryResp, now time.Time) *Snapshot {
 		key := strings.ToLower(b.ModelID + " " + b.ModelGroup + " " + b.BucketID)
 		if strings.Contains(key, "weekly") {
 			updatePoolMin(&snap.Weekly, frac, b.ResetTime)
+			switch classifyModelPool(key) {
+			case "gemini":
+				updatePoolMin(&snap.GeminiWeekly, frac, b.ResetTime)
+			case "claude":
+				updatePoolMin(&snap.ClaudeWeekly, frac, b.ResetTime)
+			}
 			continue
 		}
 		switch classifyModelPool(key) {

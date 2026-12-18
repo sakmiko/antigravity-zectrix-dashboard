@@ -48,6 +48,8 @@ type Forecast struct {
 	Gemini                   PoolPrediction `json:"gemini"`
 	Claude                   PoolPrediction `json:"claude"`
 	Weekly                   PoolPrediction `json:"weekly"`
+	GeminiWeekly             PoolPrediction `json:"gemini_weekly"`
+	ClaudeWeekly             PoolPrediction `json:"claude_weekly"`
 	Bottleneck               PoolPrediction `json:"bottleneck"`
 }
 
@@ -124,6 +126,7 @@ func (s *State) Compute(now time.Time, staleAfter time.Duration, opts ComputeOpt
 
 	gemPts := make([]Point, 0, len(s.Snapshots))
 	claPts := make([]Point, 0, len(s.Snapshots))
+	wkPts := make([]Point, 0, len(s.Snapshots))
 	for _, sn := range s.Snapshots {
 		if sn.Gemini.Available {
 			gemPts = append(gemPts, Point{Time: sn.CapturedAt, Pct: sn.Gemini.RemainingPct, ResetAt: sn.Gemini.ResetAt})
@@ -131,15 +134,37 @@ func (s *State) Compute(now time.Time, staleAfter time.Duration, opts ComputeOpt
 		if sn.Claude.Available {
 			claPts = append(claPts, Point{Time: sn.CapturedAt, Pct: sn.Claude.RemainingPct, ResetAt: sn.Claude.ResetAt})
 		}
+		if sn.Weekly.Available {
+			wkPts = append(wkPts, Point{Time: sn.CapturedAt, Pct: sn.Weekly.RemainingPct, ResetAt: sn.Weekly.ResetAt})
+		}
 	}
 
 	gem := predictPool(latest.Gemini, gemPts, latest.CapturedAt)
 	cla := predictPool(latest.Claude, claPts, latest.CapturedAt)
-	wk := PoolPrediction{
-		Name:         "WEEKLY",
-		RemainingPct: latest.Weekly.RemainingPct,
-		ResetAt:      latest.Weekly.ResetAt,
-		Available:    latest.Weekly.Available,
+	wk := predictPool(latest.Weekly, wkPts, latest.CapturedAt)
+	if wk.Name == "" {
+		wk.Name = "WEEKLY"
+	}
+	gemWkSrc := latest.GeminiWeekly
+	if !gemWkSrc.Available && latest.Weekly.Available {
+		gemWkSrc = latest.Weekly
+	}
+	claWkSrc := latest.ClaudeWeekly
+	if !claWkSrc.Available && latest.Weekly.Available {
+		claWkSrc = latest.Weekly
+	}
+	gemWk := PoolPrediction{
+		Name:         "GEMINI_WEEKLY",
+		RemainingPct: gemWkSrc.RemainingPct,
+		ResetAt:      gemWkSrc.ResetAt,
+		Available:    gemWkSrc.Available,
+		RunwayHours:  -1,
+	}
+	claWk := PoolPrediction{
+		Name:         "CLAUDE_WEEKLY",
+		RemainingPct: claWkSrc.RemainingPct,
+		ResetAt:      claWkSrc.ResetAt,
+		Available:    claWkSrc.Available,
 		RunwayHours:  -1,
 	}
 
@@ -155,6 +180,8 @@ func (s *State) Compute(now time.Time, staleAfter time.Duration, opts ComputeOpt
 		Gemini:                   gem,
 		Claude:                   cla,
 		Weekly:                   wk,
+		GeminiWeekly:             gemWk,
+		ClaudeWeekly:             claWk,
 		Bottleneck:               bottleneck,
 	}
 }

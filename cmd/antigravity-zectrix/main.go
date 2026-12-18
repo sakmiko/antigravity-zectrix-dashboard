@@ -429,10 +429,15 @@ func sampleForecast(now time.Time, tierOverride string, cfg *config.Config) *pre
 		RunwayHours: 23.0, ExhaustAt: now.Add(23 * time.Hour),
 		ResetAt: now.Add(13*time.Hour + 30*time.Minute), Available: true,
 	}
-	wk := predictor.PoolPrediction{
-		Name: "WEEKLY", RemainingPct: 62, ResetAt: now.Add(86 * time.Hour),
-		Available: true, RunwayHours: -1,
+	gemWk := predictor.PoolPrediction{
+		Name: "GEMINI_WEEKLY", RemainingPct: 82,
+		ResetAt: now.Add(102 * time.Hour), Available: true, RunwayHours: -1,
 	}
+	claWk := predictor.PoolPrediction{
+		Name: "CLAUDE_WEEKLY", RemainingPct: 54,
+		ResetAt: now.Add(86 * time.Hour), Available: true, RunwayHours: -1,
+	}
+	wk := claWk
 	email := cfg.AccountEmail
 	if email == "" {
 		email = "developer@gmail.com"
@@ -448,6 +453,8 @@ func sampleForecast(now time.Time, tierOverride string, cfg *config.Config) *pre
 		Gemini:                   gem,
 		Claude:                   cla,
 		Weekly:                   wk,
+		GeminiWeekly:             gemWk,
+		ClaudeWeekly:             claWk,
 		Bottleneck:               cla,
 	}
 }
