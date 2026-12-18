@@ -1,0 +1,78 @@
+name: Linux 多架构构建与发布
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            goarm: ""
+          - arch: arm64
+            goarm: ""
+          - arch: arm
+            goarm: "7"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: 测试
+        if: matrix.arch == 'amd64'
+        run: go test ./...
+      - name: 构建 Linux 静态二进制
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: ${{ matrix.arch }}
+          GOARM: ${{ matrix.goarm }}
+        run: |
+          mkdir -p dist
+          go build -trimpath -ldflags="-s -w" -o dist/antigravity-zectrix ./cmd/antigravity-zectrix
+          cp README.md config.toml.example .env.example dist/ 2>/dev/null || true
+          suffix="${{ matrix.arch }}${{ matrix.goarm }}"
+          tar -czf "antigravity-zectrix-linux-${suffix}.tar.gz" -C dist .
+          sha256sum "antigravity-zectrix-linux-${suffix}.tar.gz" > "antigravity-zectrix-linux-${suffix}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-zectrix-linux-${{ matrix.arch }}${{ matrix.goarm }}
+          path: |
+            antigravity-zectrix-linux-*.tar.gz
+            antigravity-zectrix-linux-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: all_dist
+          merge-multiple: true
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="v$(cat VERSION)"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，跳过"
+            exit 0
+          fi
+          ls -la all_dist/
+          gh release create "$tag" all_dist/* --target "$GITHUB_SHA" --generate-notes
